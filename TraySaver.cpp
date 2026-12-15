@@ -644,7 +644,7 @@ void AddTrayIcon(HWND hwnd) {
     g_nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
     g_nid.uCallbackMessage = WM_TRAYICON;
     g_nid.hIcon = LoadAppTrayIcon();
-    lstrcpyA(g_nid.szTip, "Blank Screensaver (TraySaver)");
+    lstrcpyA(g_nid.szTip, "TraySaver");
     g_trayIconAdded = Shell_NotifyIconA(NIM_ADD, &g_nid);
 }
 
@@ -894,7 +894,7 @@ LRESULT CALLBACK MainProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) {
                 SetWindowPos(g_hwndOverlay, HWND_TOPMOST, 0, 0, 0, 0,
                              SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
             }
-            
+
             g_isVideoPaused = g_smtcYouTubePlaying.load() ? TRUE : FALSE;
 
             if (g_isVideoPaused && g_isOverlayVisible && !g_isManualActivation) {
