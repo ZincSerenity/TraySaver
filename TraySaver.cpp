@@ -7,6 +7,7 @@
 #include <oleauto.h>
 #include <shellapi.h>
 #include <uiautomation.h>
+#include <mmsystem.h>
 #include <atomic>
 #include <cwchar>
 #include <cwctype>
@@ -108,14 +109,21 @@ const IID IID_IUIValuePattern = { 0xA94CD8B1, 0x0844, 0x4CD6, { 0x9D, 0x2D, 0x64
 #define IDM_TIME_5M      1002
 #define IDM_TIME_10M     1003
 #define IDM_TIME_CUSTOM  1004
+#define IDM_VOL_0        1010
+#define IDM_VOL_25       1011
+#define IDM_VOL_50       1012
+#define IDM_VOL_75       1013
+#define IDM_VOL_100      1014
 #define IDM_PAUSE        1005
 #define IDM_EXIT         1006
 
 const char* G_MUTEX_NAME = "Global\\TraySaver_SingleInstance_Mutex_98F72A";
 const char* G_REG_SUBKEY = "Software\\TraySaver";
 const char* G_ICON_PATH  = "C:\\Program Files\\TraySaver\\assets\\icon.ico";
+const char* G_MEOW_PATH  = "C:\\Program Files\\TraySaver\\assets\\meow.mp3";
 
 DWORD g_idleThresholdMs = 300000; // Default: 5 min
+DWORD g_meowVolume = 80;          // Default: 80% (0..100)
 std::atomic<bool> g_isUserPaused(false);
 std::atomic<bool> g_smtcYouTubePlaying(false);
 
@@ -149,6 +157,8 @@ void SaveConfig() {
         REG_OPTION_NON_VOLATILE, KEY_WRITE, NULL, &hKey, NULL) == ERROR_SUCCESS) {
         RegSetValueExA(hKey, "IdleThresholdMs", 0, REG_DWORD,
             (const BYTE*)&g_idleThresholdMs, sizeof(g_idleThresholdMs));
+        RegSetValueExA(hKey, "MeowVolume", 0, REG_DWORD,
+            (const BYTE*)&g_meowVolume, sizeof(g_meowVolume));
         RegCloseKey(hKey);
     }
 }
@@ -165,8 +175,44 @@ void LoadConfig() {
                 g_idleThresholdMs = savedMs;
             }
         }
+
+        DWORD savedVol = 0;
+        dataSize = sizeof(savedVol);
+        type = 0;
+        if (RegQueryValueExA(hKey, "MeowVolume", NULL, &type,
+            (BYTE*)&savedVol, &dataSize) == ERROR_SUCCESS && type == REG_DWORD) {
+            if (savedVol <= 100) {
+                g_meowVolume = savedVol;
+            }
+        }
         RegCloseKey(hKey);
     }
+}
+
+// ============================================================================
+// Meow Audio Playback (MCI / winmm.dll)
+// ============================================================================
+void PlayMeowSound() {
+    if (g_meowVolume == 0) return;
+
+    mciSendStringA("close TraySaverMeow", NULL, 0, NULL);
+
+    char openCmd[MAX_PATH + 64];
+    wsprintfA(openCmd, "open \"%s\" type mpegvideo alias TraySaverMeow", G_MEOW_PATH);
+    if (mciSendStringA(openCmd, NULL, 0, NULL) != 0) {
+        return;
+    }
+
+    DWORD mciVolume = (g_meowVolume * 1000) / 100;
+    char volCmd[64];
+    wsprintfA(volCmd, "setaudio TraySaverMeow volume to %lu", mciVolume);
+    mciSendStringA(volCmd, NULL, 0, NULL);
+
+    mciSendStringA("play TraySaverMeow from 0", NULL, 0, NULL);
+}
+
+void StopMeowSound() {
+    mciSendStringA("close TraySaverMeow", NULL, 0, NULL);
 }
 
 // Enable Per-Monitor V2 DPI Awareness so screen bounds use exact physical pixels
@@ -363,7 +409,6 @@ BOOL InspectChromeWindow(HWND hwnd, ChromeYouTubeVerifyCtx* ctx) {
     const wchar_t* smtcTitle = ctx->smtcTitle;
     BOOL hasTitle = (smtcTitle && smtcTitle[0] != L'\0');
 
-    // Fast path: active tab title already confirms YouTube without invoking UIA
     if (wcsstr(winTitle, L" - YouTube") != NULL) {
         if (!hasTitle || wcsstr(winTitle, smtcTitle) != NULL) {
             return TRUE;
@@ -438,7 +483,6 @@ BOOL CALLBACK EnumChromeVerifyProc(HWND hwnd, LPARAM lParam) {
     ChromeYouTubeVerifyCtx* ctx = (ChromeYouTubeVerifyCtx*)lParam;
     if (!IsWindowVisible(hwnd)) return TRUE;
 
-    // Cheap class-name filter avoids calling OpenProcess on unrelated windows
     char className[64] = { 0 };
     if (GetClassNameA(hwnd, className, sizeof(className)) == 0 ||
         lstrcmpA(className, "Chrome_WidgetWin_1") != 0) {
@@ -569,7 +613,6 @@ DWORD WINAPI SmtcMonitorThread(LPVOID lpParam) {
     HANDLE waitHandles[2] = { g_hStopEvent, g_hWakeEvent };
 
     while (WaitForSingleObject(g_hStopEvent, 0) != WAIT_OBJECT_0) {
-        // Sleep indefinitely with zero background work while manually paused
         if (g_isUserPaused.load()) {
             g_smtcYouTubePlaying.store(false);
             lastSmtcTitle[0] = L'\0';
@@ -581,7 +624,6 @@ DWORD WINAPI SmtcMonitorThread(LPVOID lpParam) {
             continue;
         }
 
-        // Reuse the SMTC session manager across polls; only re-request if missing or stale
         if (!pManager && pStatics) {
             IAsyncOperation<ISmtcSessionManager>* pMgrOp = NULL;
             if (SUCCEEDED(pStatics->RequestAsync(&pMgrOp)) && pMgrOp) {
@@ -666,7 +708,6 @@ DWORD WINAPI SmtcMonitorThread(LPVOID lpParam) {
             }
         }
 
-        // Clear cache once Chrome stops playing so the next video checks fresh immediately
         if (!sawChromePlaying) {
             lastSmtcTitle[0] = L'\0';
             lastUiaCheckTick = 0;
@@ -675,7 +716,6 @@ DWORD WINAPI SmtcMonitorThread(LPVOID lpParam) {
 
         g_smtcYouTubePlaying.store(isYouTubePlayingNow);
 
-        // Single event-driven 4-second wait (exits or wakes immediately when signaled)
         DWORD waitRes = WaitForMultipleObjects(2, waitHandles, FALSE, 4000);
         if (waitRes == WAIT_OBJECT_0) break;
     }
@@ -732,7 +772,7 @@ void AddTrayIcon(HWND hwnd) {
     g_nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
     g_nid.uCallbackMessage = WM_TRAYICON;
     g_nid.hIcon = LoadAppTrayIcon();
-    lstrcpyA(g_nid.szTip, "TraySaver");
+    lstrcpyA(g_nid.szTip, "TraySaver (Click to meow)");
     g_trayIconAdded = Shell_NotifyIconA(NIM_ADD, &g_nid);
 }
 
@@ -885,23 +925,45 @@ LRESULT CALLBACK MainProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) {
 
     switch (uMsg) {
     case WM_TRAYICON:
-        if (lParam == WM_RBUTTONUP) {
+        if (lParam == WM_LBUTTONUP) {
+            PlayMeowSound();
+        } else if (lParam == WM_RBUTTONUP) {
             HMENU hMenu = CreatePopupMenu();
             AppendMenuA(hMenu, MF_STRING, IDM_ACTIVATE_NOW, "Activate Now");
             AppendMenuA(hMenu, MF_SEPARATOR, 0, NULL);
 
-            AppendMenuA(hMenu, MF_STRING | (g_idleThresholdMs == 60000 ? MF_CHECKED : 0), IDM_TIME_1M, "1 Minute");
-            AppendMenuA(hMenu, MF_STRING | (g_idleThresholdMs == 300000 ? MF_CHECKED : 0), IDM_TIME_5M, "5 Minutes");
-            AppendMenuA(hMenu, MF_STRING | (g_idleThresholdMs == 600000 ? MF_CHECKED : 0), IDM_TIME_10M, "10 Minutes");
+            // Options submenu (duration presets + meow volume)
+            HMENU hOptionsMenu = CreatePopupMenu();
+            AppendMenuA(hOptionsMenu, MF_STRING | (g_idleThresholdMs == 60000 ? MF_CHECKED : 0), IDM_TIME_1M, "1 Minute");
+            AppendMenuA(hOptionsMenu, MF_STRING | (g_idleThresholdMs == 300000 ? MF_CHECKED : 0), IDM_TIME_5M, "5 Minutes");
+            AppendMenuA(hOptionsMenu, MF_STRING | (g_idleThresholdMs == 600000 ? MF_CHECKED : 0), IDM_TIME_10M, "10 Minutes");
 
             char customLabel[32];
             if (g_idleThresholdMs != 60000 && g_idleThresholdMs != 300000 && g_idleThresholdMs != 600000) {
                 wsprintfA(customLabel, "Custom (%d min)...", g_idleThresholdMs / 60000);
-                AppendMenuA(hMenu, MF_STRING | MF_CHECKED, IDM_TIME_CUSTOM, customLabel);
+                AppendMenuA(hOptionsMenu, MF_STRING | MF_CHECKED, IDM_TIME_CUSTOM, customLabel);
             } else {
-                AppendMenuA(hMenu, MF_STRING, IDM_TIME_CUSTOM, "Custom...");
+                AppendMenuA(hOptionsMenu, MF_STRING, IDM_TIME_CUSTOM, "Custom...");
             }
 
+            AppendMenuA(hOptionsMenu, MF_SEPARATOR, 0, NULL);
+
+            HMENU hVolumeMenu = CreatePopupMenu();
+            AppendMenuA(hVolumeMenu, MF_STRING | (g_meowVolume == 0 ? MF_CHECKED : 0), IDM_VOL_0, "Mute (0%)");
+            AppendMenuA(hVolumeMenu, MF_STRING | (g_meowVolume == 25 ? MF_CHECKED : 0), IDM_VOL_25, "25%");
+            AppendMenuA(hVolumeMenu, MF_STRING | (g_meowVolume == 50 ? MF_CHECKED : 0), IDM_VOL_50, "50%");
+            AppendMenuA(hVolumeMenu, MF_STRING | (g_meowVolume == 75 ? MF_CHECKED : 0), IDM_VOL_75, "75%");
+            AppendMenuA(hVolumeMenu, MF_STRING | (g_meowVolume == 100 ? MF_CHECKED : 0), IDM_VOL_100, "100%");
+
+            char volSubLabel[48];
+            if (g_meowVolume == 0 || g_meowVolume == 25 || g_meowVolume == 50 || g_meowVolume == 75 || g_meowVolume == 100) {
+                lstrcpyA(volSubLabel, "Meow Volume");
+            } else {
+                wsprintfA(volSubLabel, "Meow Volume (%lu%%)", g_meowVolume);
+            }
+            AppendMenuA(hOptionsMenu, MF_POPUP, (UINT_PTR)hVolumeMenu, volSubLabel);
+
+            AppendMenuA(hMenu, MF_POPUP, (UINT_PTR)hOptionsMenu, "Options");
             AppendMenuA(hMenu, MF_SEPARATOR, 0, NULL);
 
             char pauseLabel[64] = "Pause";
@@ -959,11 +1021,31 @@ LRESULT CALLBACK MainProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) {
                 );
             }
             break;
+        case IDM_VOL_0:
+            g_meowVolume = 0;
+            SaveConfig();
+            break;
+        case IDM_VOL_25:
+            g_meowVolume = 25;
+            SaveConfig();
+            break;
+        case IDM_VOL_50:
+            g_meowVolume = 50;
+            SaveConfig();
+            break;
+        case IDM_VOL_75:
+            g_meowVolume = 75;
+            SaveConfig();
+            break;
+        case IDM_VOL_100:
+            g_meowVolume = 100;
+            SaveConfig();
+            break;
         case IDM_PAUSE: {
             bool paused = !g_isUserPaused.load();
             g_isUserPaused.store(paused);
             if (g_hWakeEvent) SetEvent(g_hWakeEvent);
-            break;
+            break;  
         }
         case IDM_EXIT:
             DestroyWindow(hwnd);
@@ -1005,6 +1087,7 @@ LRESULT CALLBACK MainProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) {
 
     case WM_DESTROY:
         SaveConfig();
+        StopMeowSound();
         KillTimer(hwnd, ID_TIMER);
         KillTimer(hwnd, ID_TIMER_MANUAL);
         if (g_nid.hIcon) {
@@ -1067,7 +1150,15 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine
     wcMain.lpszClassName = "TraySaverMain";
     RegisterClassA(&wcMain);
 
-    HWND hwndMain = CreateWindowExA(0, "TraySaverMain", "Screensaver App", 0, 0, 0, 0, 0, HWND_MESSAGE, NULL, hInstance, NULL);
+    HWND hwndMain = CreateWindowExA(
+        WS_EX_TOOLWINDOW, "TraySaverMain", "Screensaver App",
+        WS_OVERLAPPED, 0, 0, 0, 0,
+        NULL, NULL, hInstance, NULL
+    );
+
+    if (g_wmTaskbarCreated != 0) {
+        ChangeWindowMessageFilterEx(hwndMain, g_wmTaskbarCreated, MSGFLT_ALLOW, NULL);
+    }
 
     InitDarkMode(hwndMain);
     AddTrayIcon(hwndMain);
