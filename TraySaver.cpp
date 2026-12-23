@@ -116,7 +116,9 @@ const char* G_REG_SUBKEY = "Software\\TraySaver";
 const char* G_ICON_PATH  = "C:\\Program Files\\TraySaver\\assets\\icon.ico";
 
 DWORD g_idleThresholdMs = 300000; // Default: 5 min
-BOOL g_isUserPaused = FALSE;
+std::atomic<bool> g_isUserPaused(false);
+std::atomic<bool> g_smtcYouTubePlaying(false);
+
 BOOL g_isVideoPaused = FALSE;
 BOOL g_isOverlayVisible = FALSE;
 BOOL g_isManualActivation = FALSE;
@@ -124,11 +126,12 @@ DWORD g_overlayShownTick = 0;
 BOOL g_trayIconAdded = FALSE;
 UINT g_wmTaskbarCreated = 0;
 
-std::atomic<bool> g_smtcYouTubePlaying(false);
-std::atomic<bool> g_stopWorkerThread(false);
+HANDLE g_hStopEvent = NULL;
+HANDLE g_hWakeEvent = NULL;
 HANDLE g_hSmtcThread = NULL;
 
 HWND g_hwndOverlay = NULL;
+HWND g_hwndCustomDlg = NULL;
 HWND g_hEditInput = NULL;
 POINT g_lastCursorPos = { 0, 0 };
 NOTIFYICONDATAA g_nid = { 0 };
@@ -184,36 +187,47 @@ void EnableDpiAwareness() {
     SetProcessDPIAware();
 }
 
-// Enable Windows System-Wide Dark Mode for Windows & Context Menus
+// Enable Windows System-Wide Dark Mode (resolves DLL exports once per process)
 void InitDarkMode(HWND hwnd) {
-    HMODULE hUxTheme = LoadLibraryA("uxtheme.dll");
-    if (hUxTheme) {
-        typedef enum PreferredAppMode { AllowDark = 1, ForceDark = 2 } PreferredAppMode;
-        typedef PreferredAppMode(WINAPI* fnSetPreferredAppMode)(PreferredAppMode appMode);
-        typedef BOOL(WINAPI* fnAllowDarkModeForWindow)(HWND hwnd, BOOL allow);
-        typedef void(WINAPI* fnFlushMenuThemes)();
+    typedef enum PreferredAppMode { AllowDark = 1, ForceDark = 2 } PreferredAppMode;
+    typedef PreferredAppMode(WINAPI* fnSetPreferredAppMode)(PreferredAppMode appMode);
+    typedef BOOL(WINAPI* fnAllowDarkModeForWindow)(HWND hwnd, BOOL allow);
+    typedef void(WINAPI* fnFlushMenuThemes)();
+    typedef HRESULT(WINAPI* fnDwmSetWindowAttribute)(HWND, DWORD, LPCVOID, DWORD);
 
-        fnSetPreferredAppMode SetPreferredAppMode = (fnSetPreferredAppMode)GetProcAddress(hUxTheme, MAKEINTRESOURCEA(135));
-        fnAllowDarkModeForWindow AllowDarkModeForWindow = (fnAllowDarkModeForWindow)GetProcAddress(hUxTheme, MAKEINTRESOURCEA(133));
-        fnFlushMenuThemes FlushMenuThemes = (fnFlushMenuThemes)GetProcAddress(hUxTheme, MAKEINTRESOURCEA(136));
+    static bool s_resolved = false;
+    static fnSetPreferredAppMode s_SetPreferredAppMode = NULL;
+    static fnAllowDarkModeForWindow s_AllowDarkModeForWindow = NULL;
+    static fnFlushMenuThemes s_FlushMenuThemes = NULL;
+    static fnDwmSetWindowAttribute s_DwmSetWindowAttribute = NULL;
 
-        if (SetPreferredAppMode) SetPreferredAppMode(ForceDark);
-        if (AllowDarkModeForWindow) AllowDarkModeForWindow(hwnd, TRUE);
-        if (FlushMenuThemes) FlushMenuThemes();
+    if (!s_resolved) {
+        s_resolved = true;
 
-        FreeLibrary(hUxTheme);
+        HMODULE hUxTheme = GetModuleHandleA("uxtheme.dll");
+        if (!hUxTheme) hUxTheme = LoadLibraryA("uxtheme.dll");
+        if (hUxTheme) {
+            s_SetPreferredAppMode = (fnSetPreferredAppMode)GetProcAddress(hUxTheme, MAKEINTRESOURCEA(135));
+            s_AllowDarkModeForWindow = (fnAllowDarkModeForWindow)GetProcAddress(hUxTheme, MAKEINTRESOURCEA(133));
+            s_FlushMenuThemes = (fnFlushMenuThemes)GetProcAddress(hUxTheme, MAKEINTRESOURCEA(136));
+        }
+
+        HMODULE hDwm = GetModuleHandleA("dwmapi.dll");
+        if (!hDwm) hDwm = LoadLibraryA("dwmapi.dll");
+        if (hDwm) {
+            s_DwmSetWindowAttribute = (fnDwmSetWindowAttribute)GetProcAddress(hDwm, "DwmSetWindowAttribute");
+        }
+
+        if (s_SetPreferredAppMode) s_SetPreferredAppMode(ForceDark);
+        if (s_FlushMenuThemes) s_FlushMenuThemes();
     }
 
-    HMODULE hDwm = LoadLibraryA("dwmapi.dll");
-    if (hDwm) {
-        typedef HRESULT(WINAPI* pfnDwmSetWindowAttribute)(HWND, DWORD, LPCVOID, DWORD);
-        pfnDwmSetWindowAttribute fnDwmSetWindowAttribute = (pfnDwmSetWindowAttribute)GetProcAddress(hDwm, "DwmSetWindowAttribute");
-        if (fnDwmSetWindowAttribute) {
-            BOOL useDarkMode = TRUE;
-            fnDwmSetWindowAttribute(hwnd, 20, &useDarkMode, sizeof(useDarkMode));
-            fnDwmSetWindowAttribute(hwnd, 19, &useDarkMode, sizeof(useDarkMode));
-        }
-        FreeLibrary(hDwm);
+    if (s_AllowDarkModeForWindow) s_AllowDarkModeForWindow(hwnd, TRUE);
+
+    if (s_DwmSetWindowAttribute) {
+        BOOL useDarkMode = TRUE;
+        s_DwmSetWindowAttribute(hwnd, 20, &useDarkMode, sizeof(useDarkMode));
+        s_DwmSetWindowAttribute(hwnd, 19, &useDarkMode, sizeof(useDarkMode));
     }
 }
 
@@ -336,100 +350,84 @@ void GetProcessNameByPid(DWORD pid, char* outName, DWORD maxLen) {
 // ============================================================================
 struct ChromeYouTubeVerifyCtx {
     IUIAutomation* pAutomation;
+    IUIAutomationCondition* pEditCond;
+    IUIAutomationCondition* pTabCond;
     const wchar_t* smtcTitle;
     BOOL matched;
 };
 
-BOOL InspectChromeWindow(HWND hwnd, IUIAutomation* pAutomation, const wchar_t* smtcTitle) {
+BOOL InspectChromeWindow(HWND hwnd, ChromeYouTubeVerifyCtx* ctx) {
     wchar_t winTitle[512] = { 0 };
     GetWindowTextW(hwnd, winTitle, 511);
 
+    const wchar_t* smtcTitle = ctx->smtcTitle;
     BOOL hasTitle = (smtcTitle && smtcTitle[0] != L'\0');
 
+    // Fast path: active tab title already confirms YouTube without invoking UIA
     if (wcsstr(winTitle, L" - YouTube") != NULL) {
         if (!hasTitle || wcsstr(winTitle, smtcTitle) != NULL) {
             return TRUE;
         }
     }
 
-    if (!pAutomation) return FALSE;
+    if (!ctx->pAutomation) return FALSE;
 
     IUIAutomationElement* pRoot = NULL;
-    if (FAILED(pAutomation->ElementFromHandle(hwnd, &pRoot)) || !pRoot) {
+    if (FAILED(ctx->pAutomation->ElementFromHandle(hwnd, &pRoot)) || !pRoot) {
         return FALSE;
     }
 
     BOOL found = FALSE;
 
-    if (!hasTitle || wcsstr(winTitle, smtcTitle) != NULL) {
-        VARIANT varEdit;
-        VariantInit(&varEdit);
-        varEdit.vt = VT_I4;
-        varEdit.lVal = UIA_EditControlTypeId;
-
-        IUIAutomationCondition* pEditCond = NULL;
-        if (SUCCEEDED(pAutomation->CreatePropertyCondition(UIA_ControlTypePropertyId, varEdit, &pEditCond)) && pEditCond) {
-            IUIAutomationElementArray* pEdits = NULL;
-            if (SUCCEEDED(pRoot->FindAll(TreeScope_Descendants, pEditCond, &pEdits)) && pEdits) {
-                int count = 0;
-                pEdits->get_Length(&count);
-                for (int i = 0; i < count && !found; i++) {
-                    IUIAutomationElement* pEdit = NULL;
-                    if (SUCCEEDED(pEdits->GetElement(i, &pEdit)) && pEdit) {
-                        IUIAutomationValuePattern* pValPat = NULL;
-                        if (SUCCEEDED(pEdit->GetCurrentPatternAs(UIA_ValuePatternId, IID_IUIValuePattern, (void**)&pValPat)) && pValPat) {
-                            BSTR bstrVal = NULL;
-                            if (SUCCEEDED(pValPat->get_CurrentValue(&bstrVal)) && bstrVal) {
-                                if (ContainsCaseInsensitiveW(bstrVal, L"youtube.com")) {
-                                    found = TRUE;
-                                }
-                                SysFreeString(bstrVal);
+    if (ctx->pEditCond && (!hasTitle || wcsstr(winTitle, smtcTitle) != NULL)) {
+        IUIAutomationElementArray* pEdits = NULL;
+        if (SUCCEEDED(pRoot->FindAll(TreeScope_Descendants, ctx->pEditCond, &pEdits)) && pEdits) {
+            int count = 0;
+            pEdits->get_Length(&count);
+            for (int i = 0; i < count && !found; i++) {
+                IUIAutomationElement* pEdit = NULL;
+                if (SUCCEEDED(pEdits->GetElement(i, &pEdit)) && pEdit) {
+                    IUIAutomationValuePattern* pValPat = NULL;
+                    if (SUCCEEDED(pEdit->GetCurrentPatternAs(UIA_ValuePatternId, IID_IUIValuePattern, (void**)&pValPat)) && pValPat) {
+                        BSTR bstrVal = NULL;
+                        if (SUCCEEDED(pValPat->get_CurrentValue(&bstrVal)) && bstrVal) {
+                            if (ContainsCaseInsensitiveW(bstrVal, L"youtube.com")) {
+                                found = TRUE;
                             }
-                            pValPat->Release();
+                            SysFreeString(bstrVal);
                         }
-                        pEdit->Release();
+                        pValPat->Release();
                     }
+                    pEdit->Release();
                 }
-                pEdits->Release();
             }
-            pEditCond->Release();
+            pEdits->Release();
         }
-        VariantClear(&varEdit);
     }
 
-    if (!found) {
-        VARIANT varTab;
-        VariantInit(&varTab);
-        varTab.vt = VT_I4;
-        varTab.lVal = UIA_TabItemControlTypeId;
-
-        IUIAutomationCondition* pTabCond = NULL;
-        if (SUCCEEDED(pAutomation->CreatePropertyCondition(UIA_ControlTypePropertyId, varTab, &pTabCond)) && pTabCond) {
-            IUIAutomationElementArray* pTabs = NULL;
-            if (SUCCEEDED(pRoot->FindAll(TreeScope_Descendants, pTabCond, &pTabs)) && pTabs) {
-                int count = 0;
-                pTabs->get_Length(&count);
-                for (int i = 0; i < count && !found; i++) {
-                    IUIAutomationElement* pTab = NULL;
-                    if (SUCCEEDED(pTabs->GetElement(i, &pTab)) && pTab) {
-                        BSTR bstrName = NULL;
-                        if (SUCCEEDED(pTab->get_CurrentName(&bstrName)) && bstrName) {
-                            if (wcsstr(bstrName, L" - YouTube") != NULL &&
-                                wcsstr(bstrName, L"Audio playing") != NULL) {
-                                if (!hasTitle || wcsstr(bstrName, smtcTitle) != NULL) {
-                                    found = TRUE;
-                                }
+    if (!found && ctx->pTabCond) {
+        IUIAutomationElementArray* pTabs = NULL;
+        if (SUCCEEDED(pRoot->FindAll(TreeScope_Descendants, ctx->pTabCond, &pTabs)) && pTabs) {
+            int count = 0;
+            pTabs->get_Length(&count);
+            for (int i = 0; i < count && !found; i++) {
+                IUIAutomationElement* pTab = NULL;
+                if (SUCCEEDED(pTabs->GetElement(i, &pTab)) && pTab) {
+                    BSTR bstrName = NULL;
+                    if (SUCCEEDED(pTab->get_CurrentName(&bstrName)) && bstrName) {
+                        if (wcsstr(bstrName, L" - YouTube") != NULL &&
+                            wcsstr(bstrName, L"Audio playing") != NULL) {
+                            if (!hasTitle || wcsstr(bstrName, smtcTitle) != NULL) {
+                                found = TRUE;
                             }
-                            SysFreeString(bstrName);
                         }
-                        pTab->Release();
+                        SysFreeString(bstrName);
                     }
+                    pTab->Release();
                 }
-                pTabs->Release();
             }
-            pTabCond->Release();
+            pTabs->Release();
         }
-        VariantClear(&varTab);
     }
 
     pRoot->Release();
@@ -440,6 +438,13 @@ BOOL CALLBACK EnumChromeVerifyProc(HWND hwnd, LPARAM lParam) {
     ChromeYouTubeVerifyCtx* ctx = (ChromeYouTubeVerifyCtx*)lParam;
     if (!IsWindowVisible(hwnd)) return TRUE;
 
+    // Cheap class-name filter avoids calling OpenProcess on unrelated windows
+    char className[64] = { 0 };
+    if (GetClassNameA(hwnd, className, sizeof(className)) == 0 ||
+        lstrcmpA(className, "Chrome_WidgetWin_1") != 0) {
+        return TRUE;
+    }
+
     DWORD pid = 0;
     GetWindowThreadProcessId(hwnd, &pid);
     if (pid == 0) return TRUE;
@@ -448,15 +453,20 @@ BOOL CALLBACK EnumChromeVerifyProc(HWND hwnd, LPARAM lParam) {
     GetProcessNameByPid(pid, exeName, sizeof(exeName));
     if (lstrcmpiA(exeName, "chrome.exe") != 0) return TRUE;
 
-    if (InspectChromeWindow(hwnd, ctx->pAutomation, ctx->smtcTitle)) {
+    if (InspectChromeWindow(hwnd, ctx)) {
         ctx->matched = TRUE;
         return FALSE;
     }
     return TRUE;
 }
 
-BOOL VerifyChromeHasYouTubeVideo(IUIAutomation* pAutomation, const wchar_t* smtcTitle) {
-    ChromeYouTubeVerifyCtx ctx = { pAutomation, smtcTitle, FALSE };
+BOOL VerifyChromeHasYouTubeVideo(
+    IUIAutomation* pAutomation,
+    IUIAutomationCondition* pEditCond,
+    IUIAutomationCondition* pTabCond,
+    const wchar_t* smtcTitle
+) {
+    ChromeYouTubeVerifyCtx ctx = { pAutomation, pEditCond, pTabCond, smtcTitle, FALSE };
     EnumWindows(EnumChromeVerifyProc, (LPARAM)&ctx);
     return ctx.matched;
 }
@@ -522,7 +532,25 @@ DWORD WINAPI SmtcMonitorThread(LPVOID lpParam) {
     }
 
     IUIAutomation* pAutomation = NULL;
+    IUIAutomationCondition* pEditCond = NULL;
+    IUIAutomationCondition* pTabCond = NULL;
     CoCreateInstance(CLSID_CUIAuto, NULL, CLSCTX_INPROC_SERVER, IID_IUIAuto, (void**)&pAutomation);
+
+    if (pAutomation) {
+        VARIANT varEdit;
+        VariantInit(&varEdit);
+        varEdit.vt = VT_I4;
+        varEdit.lVal = UIA_EditControlTypeId;
+        pAutomation->CreatePropertyCondition(UIA_ControlTypePropertyId, varEdit, &pEditCond);
+        VariantClear(&varEdit);
+
+        VARIANT varTab;
+        VariantInit(&varTab);
+        varTab.vt = VT_I4;
+        varTab.lVal = UIA_TabItemControlTypeId;
+        pAutomation->CreatePropertyCondition(UIA_ControlTypePropertyId, varTab, &pTabCond);
+        VariantClear(&varTab);
+    }
 
     const wchar_t* className = L"Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager";
     HSTRING_HEADER hsHeader;
@@ -532,82 +560,130 @@ DWORD WINAPI SmtcMonitorThread(LPVOID lpParam) {
     ISmtcSessionManagerStatics* pStatics = NULL;
     pRoGetActivationFactory(hsClass, IID_ISmtcManagerStatics, (void**)&pStatics);
 
-    while (!g_stopWorkerThread.load()) {
-        bool isYouTubePlayingNow = false;
+    ISmtcSessionManager* pManager = NULL;
 
-        if (pStatics) {
+    ULONGLONG lastUiaCheckTick = 0;
+    bool cachedYouTubeMatch = false;
+    wchar_t lastSmtcTitle[512] = { 0 };
+
+    HANDLE waitHandles[2] = { g_hStopEvent, g_hWakeEvent };
+
+    while (WaitForSingleObject(g_hStopEvent, 0) != WAIT_OBJECT_0) {
+        // Sleep indefinitely with zero background work while manually paused
+        if (g_isUserPaused.load()) {
+            g_smtcYouTubePlaying.store(false);
+            lastSmtcTitle[0] = L'\0';
+            lastUiaCheckTick = 0;
+            cachedYouTubeMatch = false;
+
+            DWORD waitRes = WaitForMultipleObjects(2, waitHandles, FALSE, INFINITE);
+            if (waitRes == WAIT_OBJECT_0) break;
+            continue;
+        }
+
+        // Reuse the SMTC session manager across polls; only re-request if missing or stale
+        if (!pManager && pStatics) {
             IAsyncOperation<ISmtcSessionManager>* pMgrOp = NULL;
             if (SUCCEEDED(pStatics->RequestAsync(&pMgrOp)) && pMgrOp) {
-                ISmtcSessionManager* pManager = NULL;
-                if (WaitForAsyncOp(pMgrOp, &pManager) && pManager) {
-                    IVectorView<ISmtcSession>* pSessions = NULL;
-                    if (SUCCEEDED(pManager->GetSessions(&pSessions)) && pSessions) {
-                        unsigned int count = 0;
-                        pSessions->get_Size(&count);
-
-                        for (unsigned int i = 0; i < count && !isYouTubePlayingNow; i++) {
-                            ISmtcSession* pSession = NULL;
-                            if (SUCCEEDED(pSessions->GetAt(i, &pSession)) && pSession) {
-                                HSTRING hsAppId = NULL;
-                                bool isChrome = false;
-                                if (SUCCEEDED(pSession->get_SourceAppUserModelId(&hsAppId)) && hsAppId) {
-                                    PCWSTR rawAppId = pWindowsGetStringRawBuffer(hsAppId, NULL);
-                                    if (ContainsCaseInsensitiveW(rawAppId, L"chrome")) {
-                                        isChrome = true;
-                                    }
-                                    pWindowsDeleteString(hsAppId);
-                                }
-
-                                if (isChrome) {
-                                    ISmtcPlaybackInfo* pPlaybackInfo = NULL;
-                                    if (SUCCEEDED(pSession->GetPlaybackInfo(&pPlaybackInfo)) && pPlaybackInfo) {
-                                        int status = 0;
-                                        if (SUCCEEDED(pPlaybackInfo->get_PlaybackStatus(&status)) && status == 4) {
-                                            wchar_t smtcTitle[512] = { 0 };
-                                            IAsyncOperation<ISmtcMediaProperties>* pPropsOp = NULL;
-                                            if (SUCCEEDED(pSession->TryGetMediaPropertiesAsync(&pPropsOp)) && pPropsOp) {
-                                                ISmtcMediaProperties* pProps = NULL;
-                                                if (WaitForAsyncOp(pPropsOp, &pProps) && pProps) {
-                                                    HSTRING hsTitle = NULL;
-                                                    if (SUCCEEDED(pProps->get_Title(&hsTitle)) && hsTitle) {
-                                                        PCWSTR rawTitle = pWindowsGetStringRawBuffer(hsTitle, NULL);
-                                                        if (rawTitle) {
-                                                            wcsncpy(smtcTitle, rawTitle, 511);
-                                                            smtcTitle[511] = L'\0';
-                                                        }
-                                                        pWindowsDeleteString(hsTitle);
-                                                    }
-                                                    pProps->Release();
-                                                }
-                                                pPropsOp->Release();
-                                            }
-
-                                            if (VerifyChromeHasYouTubeVideo(pAutomation, smtcTitle)) {
-                                                isYouTubePlayingNow = true;
-                                            }
-                                        }
-                                        pPlaybackInfo->Release();
-                                    }
-                                }
-                                pSession->Release();
-                            }
-                        }
-                        pSessions->Release();
-                    }
-                    pManager->Release();
-                }
+                WaitForAsyncOp(pMgrOp, &pManager);
                 pMgrOp->Release();
             }
         }
 
+        bool isYouTubePlayingNow = false;
+        bool sawChromePlaying = false;
+
+        if (pManager) {
+            IVectorView<ISmtcSession>* pSessions = NULL;
+            if (SUCCEEDED(pManager->GetSessions(&pSessions)) && pSessions) {
+                unsigned int count = 0;
+                pSessions->get_Size(&count);
+
+                for (unsigned int i = 0; i < count && !isYouTubePlayingNow; i++) {
+                    ISmtcSession* pSession = NULL;
+                    if (SUCCEEDED(pSessions->GetAt(i, &pSession)) && pSession) {
+                        HSTRING hsAppId = NULL;
+                        bool isChrome = false;
+                        if (SUCCEEDED(pSession->get_SourceAppUserModelId(&hsAppId)) && hsAppId) {
+                            PCWSTR rawAppId = pWindowsGetStringRawBuffer(hsAppId, NULL);
+                            if (ContainsCaseInsensitiveW(rawAppId, L"chrome")) {
+                                isChrome = true;
+                            }
+                            pWindowsDeleteString(hsAppId);
+                        }
+
+                        if (isChrome) {
+                            ISmtcPlaybackInfo* pPlaybackInfo = NULL;
+                            if (SUCCEEDED(pSession->GetPlaybackInfo(&pPlaybackInfo)) && pPlaybackInfo) {
+                                int status = 0;
+                                if (SUCCEEDED(pPlaybackInfo->get_PlaybackStatus(&status)) && status == 4) {
+                                    sawChromePlaying = true;
+
+                                    wchar_t smtcTitle[512] = { 0 };
+                                    IAsyncOperation<ISmtcMediaProperties>* pPropsOp = NULL;
+                                    if (SUCCEEDED(pSession->TryGetMediaPropertiesAsync(&pPropsOp)) && pPropsOp) {
+                                        ISmtcMediaProperties* pProps = NULL;
+                                        if (WaitForAsyncOp(pPropsOp, &pProps) && pProps) {
+                                            HSTRING hsTitle = NULL;
+                                            if (SUCCEEDED(pProps->get_Title(&hsTitle)) && hsTitle) {
+                                                PCWSTR rawTitle = pWindowsGetStringRawBuffer(hsTitle, NULL);
+                                                if (rawTitle) {
+                                                    wcsncpy(smtcTitle, rawTitle, 511);
+                                                    smtcTitle[511] = L'\0';
+                                                }
+                                                pWindowsDeleteString(hsTitle);
+                                            }
+                                            pProps->Release();
+                                        }
+                                        pPropsOp->Release();
+                                    }
+
+                                    ULONGLONG nowTick = GetTickCount64();
+                                    bool titleChanged = (wcscmp(lastSmtcTitle, smtcTitle) != 0);
+                                    if (titleChanged || (nowTick - lastUiaCheckTick) >= 5000) {
+                                        cachedYouTubeMatch = VerifyChromeHasYouTubeVideo(
+                                            pAutomation, pEditCond, pTabCond, smtcTitle
+                                        ) ? true : false;
+                                        wcsncpy(lastSmtcTitle, smtcTitle, 511);
+                                        lastSmtcTitle[511] = L'\0';
+                                        lastUiaCheckTick = nowTick;
+                                    }
+
+                                    if (cachedYouTubeMatch) {
+                                        isYouTubePlayingNow = true;
+                                    }
+                                }
+                                pPlaybackInfo->Release();
+                            }
+                        }
+                        pSession->Release();
+                    }
+                }
+                pSessions->Release();
+            } else {
+                pManager->Release();
+                pManager = NULL;
+            }
+        }
+
+        // Clear cache once Chrome stops playing so the next video checks fresh immediately
+        if (!sawChromePlaying) {
+            lastSmtcTitle[0] = L'\0';
+            lastUiaCheckTick = 0;
+            cachedYouTubeMatch = false;
+        }
+
         g_smtcYouTubePlaying.store(isYouTubePlayingNow);
 
-        for (int s = 0; s < 10 && !g_stopWorkerThread.load(); s++) {
-            Sleep(100);
-        }
+        // Single event-driven 4-second wait (exits or wakes immediately when signaled)
+        DWORD waitRes = WaitForMultipleObjects(2, waitHandles, FALSE, 4000);
+        if (waitRes == WAIT_OBJECT_0) break;
     }
 
+    if (pManager) pManager->Release();
     if (pStatics) pStatics->Release();
+    if (pEditCond) pEditCond->Release();
+    if (pTabCond) pTabCond->Release();
     if (pAutomation) pAutomation->Release();
     FreeLibrary(hCombase);
     CoUninitialize();
@@ -637,7 +713,19 @@ void ShowScreensaverOverlay() {
     ShowCursor(FALSE);
 }
 
+void HideScreensaverOverlay() {
+    if (!g_isOverlayVisible) return;
+    g_isOverlayVisible = FALSE;
+    g_isManualActivation = FALSE;
+    ShowWindow(g_hwndOverlay, SW_HIDE);
+    ShowCursor(TRUE);
+}
+
 void AddTrayIcon(HWND hwnd) {
+    if (g_nid.hIcon) {
+        DestroyIcon(g_nid.hIcon);
+        g_nid.hIcon = NULL;
+    }
     g_nid.cbSize = sizeof(NOTIFYICONDATAA);
     g_nid.hWnd = hwnd;
     g_nid.uID = 1;
@@ -704,7 +792,7 @@ LRESULT CALLBACK CustomDlgProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lPara
 
             SetBkMode(hdc, TRANSPARENT);
             SetTextColor(hdc, RGB(255, 255, 255));
-            
+
             HFONT hOldFont = (HFONT)SelectObject(hdc, g_hSegoeFont);
             DrawTextA(hdc, "OK", -1, &pdis->rcItem, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
             SelectObject(hdc, hOldFont);
@@ -738,6 +826,8 @@ LRESULT CALLBACK CustomDlgProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lPara
             DeleteObject(g_hSegoeFont);
             g_hSegoeFont = NULL;
         }
+        g_hEditInput = NULL;
+        g_hwndCustomDlg = NULL;
         break;
 
     default:
@@ -757,10 +847,7 @@ LRESULT CALLBACK OverlayProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam)
         if (GetTickCount() - g_overlayShownTick < 350) {
             break;
         }
-        g_isOverlayVisible = FALSE;
-        g_isManualActivation = FALSE;
-        ShowWindow(hwnd, SW_HIDE);
-        ShowCursor(TRUE);
+        HideScreensaverOverlay();
         break;
 
     case WM_MOUSEMOVE: {
@@ -771,10 +858,7 @@ LRESULT CALLBACK OverlayProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam)
         POINT pt;
         GetCursorPos(&pt);
         if (std::abs(pt.x - g_lastCursorPos.x) > 5 || std::abs(pt.y - g_lastCursorPos.y) > 5) {
-            g_isOverlayVisible = FALSE;
-            g_isManualActivation = FALSE;
-            ShowWindow(hwnd, SW_HIDE);
-            ShowCursor(TRUE);
+            HideScreensaverOverlay();
         }
         break;
     }
@@ -782,9 +866,7 @@ LRESULT CALLBACK OverlayProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam)
     case WM_PAINT: {
         PAINTSTRUCT ps;
         HDC hdc = BeginPaint(hwnd, &ps);
-        HBRUSH hBrush = CreateSolidBrush(RGB(0, 0, 0));
-        FillRect(hdc, &ps.rcPaint, hBrush);
-        DeleteObject(hBrush);
+        FillRect(hdc, &ps.rcPaint, (HBRUSH)GetStockObject(BLACK_BRUSH));
         EndPaint(hwnd, &ps);
         return 0;
     }
@@ -796,7 +878,7 @@ LRESULT CALLBACK OverlayProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam)
 
 // Main Background Window Proc
 LRESULT CALLBACK MainProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) {
-    if (uMsg == g_wmTaskbarCreated) {
+    if (g_wmTaskbarCreated != 0 && uMsg == g_wmTaskbarCreated) {
         AddTrayIcon(hwnd);
         return 0;
     }
@@ -825,7 +907,7 @@ LRESULT CALLBACK MainProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) {
             char pauseLabel[64] = "Pause";
             UINT pauseFlags = MF_STRING;
 
-            if (g_isUserPaused) {
+            if (g_isUserPaused.load()) {
                 pauseFlags |= MF_CHECKED;
             } else if (g_isVideoPaused) {
                 lstrcpyA(pauseLabel, "Pause (Auto-paused: YouTube)");
@@ -861,20 +943,31 @@ LRESULT CALLBACK MainProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) {
             g_idleThresholdMs = 600000;
             SaveConfig();
             break;
-        case IDM_TIME_CUSTOM: {
-            CreateWindowExA(
-                WS_EX_DLGMODALFRAME | WS_EX_TOPMOST,
-                "TraySaverCustomDlg", "Set Timeout",
-                WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_VISIBLE,
-                (GetSystemMetrics(SM_CXSCREEN) - 260) / 2,
-                (GetSystemMetrics(SM_CYSCREEN) - 150) / 2,
-                260, 150,
-                hwnd, NULL, GetModuleHandle(NULL), NULL
-            );
+        case IDM_TIME_CUSTOM:
+            if (g_hwndCustomDlg && IsWindow(g_hwndCustomDlg)) {
+                SetForegroundWindow(g_hwndCustomDlg);
+                if (g_hEditInput) SetFocus(g_hEditInput);
+            } else {
+                g_hwndCustomDlg = CreateWindowExA(
+                    WS_EX_DLGMODALFRAME | WS_EX_TOPMOST,
+                    "TraySaverCustomDlg", "Set Timeout",
+                    WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_VISIBLE,
+                    (GetSystemMetrics(SM_CXSCREEN) - 260) / 2,
+                    (GetSystemMetrics(SM_CYSCREEN) - 150) / 2,
+                    260, 150,
+                    hwnd, NULL, GetModuleHandle(NULL), NULL
+                );
+            }
+            break;
+        case IDM_PAUSE: {
+            bool paused = !g_isUserPaused.load();
+            g_isUserPaused.store(paused);
+            if (g_hWakeEvent) SetEvent(g_hWakeEvent);
             break;
         }
-        case IDM_PAUSE: g_isUserPaused = !g_isUserPaused; break;
-        case IDM_EXIT:  DestroyWindow(hwnd); break;
+        case IDM_EXIT:
+            DestroyWindow(hwnd);
+            break;
         }
         break;
 
@@ -890,7 +983,7 @@ LRESULT CALLBACK MainProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) {
                 AddTrayIcon(hwnd);
             }
 
-            if (g_isOverlayVisible) {
+            if (g_isOverlayVisible && GetWindow(g_hwndOverlay, GW_HWNDPREV) != NULL) {
                 SetWindowPos(g_hwndOverlay, HWND_TOPMOST, 0, 0, 0, 0,
                              SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
             }
@@ -898,12 +991,10 @@ LRESULT CALLBACK MainProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) {
             g_isVideoPaused = g_smtcYouTubePlaying.load() ? TRUE : FALSE;
 
             if (g_isVideoPaused && g_isOverlayVisible && !g_isManualActivation) {
-                g_isOverlayVisible = FALSE;
-                ShowWindow(g_hwndOverlay, SW_HIDE);
-                ShowCursor(TRUE);
+                HideScreensaverOverlay();
             }
 
-            if (!g_isUserPaused && !g_isVideoPaused) {
+            if (!g_isUserPaused.load() && !g_isVideoPaused) {
                 if (GetSystemIdleTimeMs() >= g_idleThresholdMs && !g_isOverlayVisible) {
                     g_isManualActivation = FALSE;
                     ShowScreensaverOverlay();
@@ -914,8 +1005,12 @@ LRESULT CALLBACK MainProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) {
 
     case WM_DESTROY:
         SaveConfig();
+        KillTimer(hwnd, ID_TIMER);
         KillTimer(hwnd, ID_TIMER_MANUAL);
-        if (g_nid.hIcon) DestroyIcon(g_nid.hIcon);
+        if (g_nid.hIcon) {
+            DestroyIcon(g_nid.hIcon);
+            g_nid.hIcon = NULL;
+        }
         Shell_NotifyIconA(NIM_DELETE, &g_nid);
         PostQuitMessage(0);
         break;
@@ -977,7 +1072,11 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine
     InitDarkMode(hwndMain);
     AddTrayIcon(hwndMain);
 
-    g_hSmtcThread = CreateThread(NULL, 0, SmtcMonitorThread, NULL, 0, NULL);
+    g_hStopEvent = CreateEventA(NULL, TRUE, FALSE, NULL);
+    g_hWakeEvent = CreateEventA(NULL, FALSE, FALSE, NULL);
+    if (g_hStopEvent && g_hWakeEvent) {
+        g_hSmtcThread = CreateThread(NULL, 0, SmtcMonitorThread, NULL, 0, NULL);
+    }
 
     SetTimer(hwndMain, ID_TIMER, 1000, NULL);
 
@@ -987,10 +1086,19 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine
         DispatchMessage(&msg);
     }
 
-    g_stopWorkerThread.store(true);
+    if (g_hStopEvent) SetEvent(g_hStopEvent);
     if (g_hSmtcThread) {
         WaitForSingleObject(g_hSmtcThread, 2000);
         CloseHandle(g_hSmtcThread);
+        g_hSmtcThread = NULL;
+    }
+    if (g_hStopEvent) {
+        CloseHandle(g_hStopEvent);
+        g_hStopEvent = NULL;
+    }
+    if (g_hWakeEvent) {
+        CloseHandle(g_hWakeEvent);
+        g_hWakeEvent = NULL;
     }
 
     CoUninitialize();
