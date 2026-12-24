@@ -119,8 +119,44 @@ const IID IID_IUIValuePattern = { 0xA94CD8B1, 0x0844, 0x4CD6, { 0x9D, 0x2D, 0x64
 
 const char* G_MUTEX_NAME = "Global\\TraySaver_SingleInstance_Mutex_98F72A";
 const char* G_REG_SUBKEY = "Software\\TraySaver";
-const char* G_ICON_PATH  = "C:\\Program Files\\TraySaver\\assets\\icon.ico";
-const char* G_MEOW_PATH  = "C:\\Program Files\\TraySaver\\assets\\meow.mp3";
+
+char g_iconPath[MAX_PATH] = { 0 };
+char g_meowPath[MAX_PATH] = { 0 };
+
+void InitAssetPaths() {
+    char exePath[MAX_PATH] = { 0 };
+    DWORD len = GetModuleFileNameA(NULL, exePath, MAX_PATH);
+    if (len == 0 || len >= MAX_PATH) {
+        lstrcpyA(g_iconPath, "assets\\icon.ico");
+        lstrcpyA(g_meowPath, "assets\\meow.mp3");
+        return;
+    }
+
+    char* lastSlash = strrchr(exePath, '\\');
+    if (lastSlash) {
+        *(lastSlash + 1) = '\0';
+    } else {
+        exePath[0] = '\0';
+    }
+
+    size_t baseLen = strlen(exePath);
+    const char* iconRel = "assets\\icon.ico";
+    const char* meowRel = "assets\\meow.mp3";
+
+    if (baseLen + strlen(iconRel) < MAX_PATH) {
+        lstrcpyA(g_iconPath, exePath);
+        lstrcatA(g_iconPath, iconRel);
+    } else {
+        lstrcpyA(g_iconPath, iconRel);
+    }
+
+    if (baseLen + strlen(meowRel) < MAX_PATH) {
+        lstrcpyA(g_meowPath, exePath);
+        lstrcatA(g_meowPath, meowRel);
+    } else {
+        lstrcpyA(g_meowPath, meowRel);
+    }
+}
 
 DWORD g_idleThresholdMs = 300000; // Default: 5 min
 DWORD g_meowVolume = 80;          // Default: 80% (0..100)
@@ -190,29 +226,62 @@ void LoadConfig() {
 }
 
 // ============================================================================
-// Meow Audio Playback (MCI / winmm.dll)
+// Meow Audio Playback (MCI / winmm.dll - Overlapping Aliases for Spam-Click)
 // ============================================================================
+static const int G_MEOW_POOL_SIZE = 16;
+static DWORD g_meowSeq = 0;
+
+void CleanupFinishedMeowAliases() {
+    for (int i = 0; i < G_MEOW_POOL_SIZE; i++) {
+        char alias[32];
+        wsprintfA(alias, "TraySaverMeow_%d", i);
+
+        char statusCmd[64];
+        wsprintfA(statusCmd, "status %s mode", alias);
+
+        char mode[32] = { 0 };
+        if (mciSendStringA(statusCmd, mode, sizeof(mode) - 1, NULL) == 0) {
+            if (lstrcmpiA(mode, "stopped") == 0) {
+                char closeCmd[64];
+                wsprintfA(closeCmd, "close %s", alias);
+                mciSendStringA(closeCmd, NULL, 0, NULL);
+            }
+        }
+    }
+}
+
 void PlayMeowSound() {
     if (g_meowVolume == 0) return;
 
-    mciSendStringA("close TraySaverMeow", NULL, 0, NULL);
+    char alias[32];
+    wsprintfA(alias, "TraySaverMeow_%lu", g_meowSeq++ % G_MEOW_POOL_SIZE);
 
-    char openCmd[MAX_PATH + 64];
-    wsprintfA(openCmd, "open \"%s\" type mpegvideo alias TraySaverMeow", G_MEOW_PATH);
+    char closeCmd[64];
+    wsprintfA(closeCmd, "close %s", alias);
+    mciSendStringA(closeCmd, NULL, 0, NULL);
+
+    char openCmd[MAX_PATH + 96];
+    wsprintfA(openCmd, "open \"%s\" type mpegvideo alias %s", g_meowPath, alias);
     if (mciSendStringA(openCmd, NULL, 0, NULL) != 0) {
         return;
     }
 
     DWORD mciVolume = (g_meowVolume * 1000) / 100;
-    char volCmd[64];
-    wsprintfA(volCmd, "setaudio TraySaverMeow volume to %lu", mciVolume);
+    char volCmd[96];
+    wsprintfA(volCmd, "setaudio %s volume to %lu", alias, mciVolume);
     mciSendStringA(volCmd, NULL, 0, NULL);
 
-    mciSendStringA("play TraySaverMeow from 0", NULL, 0, NULL);
+    char playCmd[96];
+    wsprintfA(playCmd, "play %s from 0", alias);
+    mciSendStringA(playCmd, NULL, 0, NULL);
 }
 
 void StopMeowSound() {
-    mciSendStringA("close TraySaverMeow", NULL, 0, NULL);
+    for (int i = 0; i < G_MEOW_POOL_SIZE; i++) {
+        char closeCmd[64];
+        wsprintfA(closeCmd, "close TraySaverMeow_%d", i);
+        mciSendStringA(closeCmd, NULL, 0, NULL);
+    }
 }
 
 // Enable Per-Monitor V2 DPI Awareness so screen bounds use exact physical pixels
@@ -353,7 +422,7 @@ HICON LoadAppTrayIcon() {
 
     hIcon = (HICON)LoadImageA(
         NULL,
-        G_ICON_PATH,
+        g_iconPath,
         IMAGE_ICON,
         cx, cy,
         LR_LOADFROMFILE
@@ -406,13 +475,9 @@ BOOL InspectChromeWindow(HWND hwnd, ChromeYouTubeVerifyCtx* ctx) {
     wchar_t winTitle[512] = { 0 };
     GetWindowTextW(hwnd, winTitle, 511);
 
-    const wchar_t* smtcTitle = ctx->smtcTitle;
-    BOOL hasTitle = (smtcTitle && smtcTitle[0] != L'\0');
-
+    // Fast path: active tab title already confirms YouTube (handles notification badges/truncation)
     if (wcsstr(winTitle, L" - YouTube") != NULL) {
-        if (!hasTitle || wcsstr(winTitle, smtcTitle) != NULL) {
-            return TRUE;
-        }
+        return TRUE;
     }
 
     if (!ctx->pAutomation) return FALSE;
@@ -424,7 +489,7 @@ BOOL InspectChromeWindow(HWND hwnd, ChromeYouTubeVerifyCtx* ctx) {
 
     BOOL found = FALSE;
 
-    if (ctx->pEditCond && (!hasTitle || wcsstr(winTitle, smtcTitle) != NULL)) {
+    if (ctx->pEditCond) {
         IUIAutomationElementArray* pEdits = NULL;
         if (SUCCEEDED(pRoot->FindAll(TreeScope_Descendants, ctx->pEditCond, &pEdits)) && pEdits) {
             int count = 0;
@@ -462,9 +527,7 @@ BOOL InspectChromeWindow(HWND hwnd, ChromeYouTubeVerifyCtx* ctx) {
                     if (SUCCEEDED(pTab->get_CurrentName(&bstrName)) && bstrName) {
                         if (wcsstr(bstrName, L" - YouTube") != NULL &&
                             wcsstr(bstrName, L"Audio playing") != NULL) {
-                            if (!hasTitle || wcsstr(bstrName, smtcTitle) != NULL) {
-                                found = TRUE;
-                            }
+                            found = TRUE;
                         }
                         SysFreeString(bstrName);
                     }
@@ -708,10 +771,15 @@ DWORD WINAPI SmtcMonitorThread(LPVOID lpParam) {
             }
         }
 
+        // Refresh stale SMTC manager when Chrome isn't actively playing so restarts/new sessions are picked up
         if (!sawChromePlaying) {
             lastSmtcTitle[0] = L'\0';
             lastUiaCheckTick = 0;
             cachedYouTubeMatch = false;
+            if (pManager) {
+                pManager->Release();
+                pManager = NULL;
+            }
         }
 
         g_smtcYouTubePlaying.store(isYouTubePlayingNow);
@@ -772,7 +840,7 @@ void AddTrayIcon(HWND hwnd) {
     g_nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
     g_nid.uCallbackMessage = WM_TRAYICON;
     g_nid.hIcon = LoadAppTrayIcon();
-    lstrcpyA(g_nid.szTip, "TraySaver (Click to meow)");
+    lstrcpyA(g_nid.szTip, "TraySaver");
     g_trayIconAdded = Shell_NotifyIconA(NIM_ADD, &g_nid);
 }
 
@@ -1045,7 +1113,7 @@ LRESULT CALLBACK MainProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) {
             bool paused = !g_isUserPaused.load();
             g_isUserPaused.store(paused);
             if (g_hWakeEvent) SetEvent(g_hWakeEvent);
-            break;  
+            break;
         }
         case IDM_EXIT:
             DestroyWindow(hwnd);
@@ -1061,6 +1129,8 @@ LRESULT CALLBACK MainProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) {
                 ShowScreensaverOverlay();
             }
         } else if (wParam == ID_TIMER) {
+            CleanupFinishedMeowAliases();
+
             if (!g_trayIconAdded) {
                 AddTrayIcon(hwnd);
             }
@@ -1106,6 +1176,7 @@ LRESULT CALLBACK MainProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) {
 
 int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine, int nCmdShow) {
     EnableDpiAwareness();
+    InitAssetPaths();
 
     HANDLE hMutex = CreateMutexA(NULL, TRUE, G_MUTEX_NAME);
     if (GetLastError() == ERROR_ALREADY_EXISTS) {
